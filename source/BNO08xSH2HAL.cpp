@@ -49,7 +49,7 @@ void BNO08xSH2HAL::spi_close(sh2_Hal_t* self)
  * @param self sh2 HAL lib object being used with BNO08x driver instance.
  * @param pBuffer Buffer to store received packet.
  * @param len Length of bytes to read.
- * @param t_us Time in microseconds (unused, forced sh2 HAL lib required function type)
+ * @param t_us Pointer to receive packet timestamp in microseconds.
  *
  * @return Size of received packet in bytes, 0 on failure.
  */
@@ -61,12 +61,18 @@ int BNO08xSH2HAL::spi_read(sh2_Hal_t* self, uint8_t* pBuffer, unsigned len, uint
     if (!spi_wait_for_int())
         return 0;
 
+    if (t_us != nullptr)
+    {
+        uint32_t ts = imu->last_hint_ts_us;
+        *t_us = (ts != 0U) ? ts : get_time_us(self);
+    }
+
     // assert chip select
     gpio_set_level(imu->imu_config.io_cs, 0);
 
     packet_sz = spi_read_sh2_packet_header(pBuffer);
 
-    if ((packet_sz > len) || (packet_sz == 0))
+    if ((packet_sz > len) || (packet_sz < 4U))
     {
         gpio_set_level(imu->imu_config.io_cs, 1);
         return 0;
@@ -83,6 +89,9 @@ int BNO08xSH2HAL::spi_read(sh2_Hal_t* self, uint8_t* pBuffer, unsigned len, uint
 /**
  * @brief SPI tx callback for sh2 HAL lib.
  *
+ * If HINTN is currently idle HIGH and PS0/WAKE (imu_config.io_wake) is configured,
+ * pulses PS0/WAKE active-LOW to wake a sleeping/idle BNO08x so it asserts HINTN.
+ *
  * @param self sh2 HAL lib object being used with BNO08x driver instance.
  * @param pBuffer Buffer containing data to write.
  * @param len Length in bytes to write.
@@ -91,6 +100,12 @@ int BNO08xSH2HAL::spi_read(sh2_Hal_t* self, uint8_t* pBuffer, unsigned len, uint
  */
 int BNO08xSH2HAL::spi_write(sh2_Hal_t* self, uint8_t* pBuffer, unsigned len)
 {
+    // If BNO08x is idle/asleep (HINTN HIGH) and PS0/WAKE is wired, assert wake before waiting for HINTN
+    if ((imu->imu_config.io_wake != GPIO_NUM_NC) && (gpio_get_level(imu->imu_config.io_int) != 0))
+    {
+        imu->pulse_wake();
+    }
+
     // hint never asserted, fail transaction
     if (!spi_wait_for_int())
         return 0;
@@ -105,10 +120,12 @@ int BNO08xSH2HAL::spi_write(sh2_Hal_t* self, uint8_t* pBuffer, unsigned len)
     gpio_set_level(imu->imu_config.io_cs, 0);                         // assert chip select
 
     // send data packet
-    if(spi_device_polling_transmit(imu->spi_hdl, &imu->spi_transaction) != ESP_OK)
-        return 0;
+    esp_err_t tx_err = spi_device_polling_transmit(imu->spi_hdl, &imu->spi_transaction);
 
-    gpio_set_level(imu->imu_config.io_cs, 1);                         // de-assert chip select
+    gpio_set_level(imu->imu_config.io_cs, 1);                         // always de-assert chip select
+
+    if (tx_err != ESP_OK)
+        return 0;
 
     return len;
 }
@@ -118,16 +135,11 @@ int BNO08xSH2HAL::spi_write(sh2_Hal_t* self, uint8_t* pBuffer, unsigned len)
  *
  * @param self sh2 HAL lib object being used with BNO08x driver instance.
  *
- * @return Time in microseconds.
+ * @return Time in microseconds (wrapping naturally at 32-bit boundary).
  */
 uint32_t BNO08xSH2HAL::get_time_us(sh2_Hal_t* self)
 {
-    uint64_t time_us = esp_timer_get_time();
-
-    if (time_us > UINT32_MAX)
-        time_us -= UINT32_MAX;
-
-    return static_cast<uint32_t>(time_us & 0xFFFFFFFFU);
+    return static_cast<uint32_t>(esp_timer_get_time());
 }
 
 /**
@@ -216,16 +228,22 @@ uint16_t BNO08xSH2HAL::spi_read_sh2_packet_header(uint8_t* pBuffer)
 /**
  * @brief SPI rx packet body (invoked from SPI rx callback.)
  *
- * @param pBuffer Buffer to store received packet body.
+ * @param pBuffer Buffer to store received packet body (header occupies bytes 0..3).
+ * @param packet_sz Total SHTP packet size including the 4-byte header.
  *
- * @return Packet size, 0 on failure.
+ * @return Total packet size (including 4-byte header), 0 on failure.
  */
 int BNO08xSH2HAL::spi_read_sh2_packet_body(uint8_t* pBuffer, uint16_t packet_sz)
 {
+    if (packet_sz <= 4U)
+        return packet_sz;
+
+    uint16_t body_sz = packet_sz - 4U;
+
     imu->spi_transaction.rx_buffer = pBuffer + 4;
     imu->spi_transaction.tx_buffer = NULL;
-    imu->spi_transaction.length = packet_sz * 8;
-    imu->spi_transaction.rxlength = packet_sz * 8;
+    imu->spi_transaction.length = body_sz * 8;
+    imu->spi_transaction.rxlength = body_sz * 8;
     imu->spi_transaction.flags = 0;
 
     if (spi_device_polling_transmit(imu->spi_hdl, &imu->spi_transaction) != ESP_OK)
